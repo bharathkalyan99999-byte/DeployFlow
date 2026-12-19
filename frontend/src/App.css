@@ -228,6 +228,18 @@ button:disabled {
   color: #9a6500;
 }
 
+.status-badge.failed {
+  background: #fff0f0;
+  color: #b42318;
+}
+
+.status-image {
+  color: #596273;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .metrics {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -307,6 +319,7 @@ pre {
   margin: 0;
   padding: 16px;
   overflow-x: auto;
+  text-align: left;
   color: #d8dee9;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;

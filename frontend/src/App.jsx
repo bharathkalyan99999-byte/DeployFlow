@@ -4,10 +4,31 @@ import "./App.css";
 
 const API_BASE_URL = "http" + ":" + "//127.0.0.1" + ":" + "8000";
 
+// FastAPI returns a string for most errors and a list for invalid form values
+const errorMessage = (data, fallback) => {
+  if (Array.isArray(data.detail)) {
+    return data.detail
+      .map((item) => {
+        const field = item.loc[item.loc.length - 1].replaceAll("_", " ");
+        const reason =
+          item.type === "string_pattern_mismatch"
+            ? "format is not valid"
+            : item.msg;
+
+        return `${field}: ${reason}`;
+      })
+      .join(". ");
+  }
+
+  return data.detail || fallback;
+};
+
 function App() {
   const [form, setForm] = useState({
     application_name: "",
     environment: "development",
+    image: "nginx:latest",
+    container_port: 80,
     cpu: "500m",
     memory: "512Mi",
     replicas: 2,
@@ -27,8 +48,20 @@ function App() {
     }));
   };
 
+  // A failed container often explains itself in its logs
+  const showLogs = async (applicationName) => {
+    const response = await fetch(
+      `${API_BASE_URL}/deployments/${applicationName}/logs`
+    );
+
+    if (response.ok) {
+      setLogs(await response.json());
+    }
+  };
+
   const waitForDeployment = async (applicationName) => {
-    const maxAttempts = 20;
+    // Allow up to two minutes, because new images have to be downloaded
+    const maxAttempts = 120;
     const delay = 1000;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -39,7 +72,9 @@ function App() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Could not retrieve deployment status");
+        throw new Error(
+          errorMessage(data, "Could not retrieve deployment status")
+        );
       }
 
       setStatus(data);
@@ -48,10 +83,18 @@ function App() {
         return data;
       }
 
+      if (data.status === "Failed") {
+        await showLogs(applicationName);
+        throw new Error(data.message);
+      }
+
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
-    throw new Error("Deployment is taking too long to become ready");
+    throw new Error(
+      "The application did not become ready in time. " +
+        "Check that it listens on the container port you entered."
+    );
   };
 
   const refreshDeploymentData = async (applicationName) => {
@@ -102,6 +145,7 @@ function App() {
         },
         body: JSON.stringify({
           ...form,
+          container_port: Number(form.container_port),
           replicas: Number(form.replicas),
         }),
       });
@@ -109,7 +153,7 @@ function App() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Deployment failed");
+        throw new Error(errorMessage(data, "Deployment failed"));
       }
 
       setDeployment(data);
@@ -167,9 +211,38 @@ function App() {
                 <input
                   type="text"
                   placeholder="my-app"
+                  pattern="[a-z]([\-a-z0-9]{0,61}[a-z0-9])?"
+                  title="Lowercase letters, numbers and hyphens, starting with a letter"
                   value={form.application_name}
                   onChange={(e) =>
                     updateForm("application_name", e.target.value)
+                  }
+                  required
+                />
+              </label>
+
+              <label>
+                Container Image
+
+                <input
+                  type="text"
+                  placeholder="nginx:latest"
+                  value={form.image}
+                  onChange={(e) => updateForm("image", e.target.value.trim())}
+                  required
+                />
+              </label>
+
+              <label>
+                Container Port
+
+                <input
+                  type="number"
+                  min="1"
+                  max="65535"
+                  value={form.container_port}
+                  onChange={(e) =>
+                    updateForm("container_port", e.target.value)
                   }
                   required
                 />
@@ -253,7 +326,8 @@ function App() {
                 <div className="status-main">
                   <span
                     className={`status-badge ${
-                      status.status === "Running" ? "running" : "pending"
+                      { Running: "running", Failed: "failed" }[status.status] ??
+                      "pending"
                     }`}
                   >
                     {status.status}
@@ -261,6 +335,8 @@ function App() {
 
                   <strong>{status.application_name}</strong>
                 </div>
+
+                <div className="status-image">{status.image}</div>
 
                 <div className="metrics">
                   <div>
@@ -323,14 +399,14 @@ function App() {
               {logs.pods.map((pod) => (
                 <div className="pod-log" key={pod.pod}>
                   <div className="pod-name">{pod.pod}</div>
-                  <pre>{pod.logs}</pre>
+                  <pre>{pod.logs || pod.error || "No log output yet."}</pre>
                 </div>
               ))}
             </div>
           </section>
         )}
 
-        {deployment && !error && (
+        {deployment && status?.status === "Running" && !error && (
           <section className="success-message">
             <span>✓</span>
             Deployment completed successfully.

@@ -6,7 +6,7 @@ DeployFlow is a cloud-native web platform that simplifies application deployment
 
 Instead of manually creating Kubernetes resources and running `kubectl` commands, users can configure an application, choose resource requirements and replica count, deploy it, monitor its status, view pod logs, and access the deployed application from a single interface.
 
-> **Current MVP:** DeployFlow runs locally using a Kind Kubernetes cluster and deploys an Nginx container as the application workload.
+> **Current MVP:** DeployFlow runs locally on a Kind Kubernetes cluster and deploys any container image that serves TCP traffic on one port.
 
 ---
 
@@ -38,6 +38,7 @@ The platform connects a web dashboard to a FastAPI backend, which uses the Kuber
 ### Core capabilities
 
 - Self-service application deployment
+- Custom container image and port
 - CPU and memory configuration
 - Replica configuration
 - Environment selection
@@ -76,7 +77,7 @@ The platform connects a web dashboard to a FastAPI backend, which uses the Kuber
           Kubernetes Pods
                 |
                 v
-        Nginx Application
+        Your Application
                 |
                 v
         Local Port Forward
@@ -91,6 +92,14 @@ The platform connects a web dashboard to a FastAPI backend, which uses the Kuber
 
 ### Self-Service Deployment
 Users configure deployments through the web dashboard without manually creating Kubernetes manifests.
+
+### Custom Images
+Deploy a public image, such as `traefik/whoami:v1.10`, or one you built yourself. You choose the image and the port it listens on. `nginx:latest` on port 80 is the default.
+
+### Clear Failure Reasons
+If a deployment cannot start, the dashboard says why, for example that the image could not be pulled or that the container keeps exiting, and shows the container logs.
+
+A deployment is only reported as Running when every pod is on the new version and accepting connections on its port. Pods left over from the previous version do not count.
 
 ### Resource Configuration
 Each deployment can specify:
@@ -130,7 +139,7 @@ After deployment, DeployFlow creates a local Kubernetes port-forward so the depl
 | Containerization       | Docker                          |
 | Orchestration          | Kubernetes, Kind                |
 | CLI                    | kubectl                         |
-| Application Workload   | Nginx                           |
+| Application Workload   | Any container image             |
 
 ---
 
@@ -139,6 +148,7 @@ After deployment, DeployFlow creates a local Kubernetes port-forward so the depl
 1. User opens the DeployFlow dashboard.
 2. User configures the application:
    - Application name
+   - Container image and port
    - Environment
    - CPU
    - Memory
@@ -177,6 +187,8 @@ After deployment, DeployFlow creates a local Kubernetes port-forward so the depl
 {
   "application_name": "portfolio-test",
   "environment": "development",
+  "image": "traefik/whoami:v1.10",
+  "container_port": 80,
   "cpu": "100m",
   "memory": "128Mi",
   "replicas": 2
@@ -193,9 +205,12 @@ After deployment, DeployFlow creates a local Kubernetes port-forward so the depl
   "deployment": "created",
   "service": "created",
   "replicas": 2,
-  "image": "nginx:latest"
+  "image": "traefik/whoami:v1.10",
+  "container_port": 80
 }
 ```
+
+`image` and `container_port` are optional and default to `nginx:latest` and `80`.
 
 ### Deployment Monitoring
 
@@ -263,13 +278,25 @@ Open the dashboard in your browser at `http://localhost:5173`.
 From the dashboard:
 
 1. Enter an application name.
-2. Select an environment.
-3. Configure CPU and memory.
-4. Select the number of replicas.
-5. Click **Deploy Application**.
-6. Monitor deployment status.
-7. View pod logs.
-8. Open the deployed application.
+2. Enter the container image and the port it listens on.
+3. Select an environment.
+4. Configure CPU and memory.
+5. Select the number of replicas.
+6. Click **Deploy Application**.
+7. Monitor deployment status.
+8. View pod logs.
+9. Open the deployed application.
+
+### 5. Deploy an Image You Built
+
+Build the image, then load it into the Kind cluster:
+
+```bash
+docker build -t my-app:v1 .
+kind load docker-image my-app:v1 --name deployflow
+```
+
+Enter `my-app:v1` as the container image. Use a version tag and not `latest`, because Kubernetes always tries to download `latest` from a registry.
 
 ---
 
@@ -327,6 +354,17 @@ HTTP 200 OK
 - Logs displayed from both Kubernetes pods
 - Application access link generated
 
+**Custom images, tested on a local Kind cluster:**
+
+| Case                                             | Result                                         |
+|--------------------------------------------------|------------------------------------------------|
+| Public image (`traefik/whoami:v1.10`)            | Running, page opened through the access link   |
+| Image built locally, listening on port 3000      | Running, page opened through the access link   |
+| Image tag that does not exist                    | Failed, "Could not pull the image"             |
+| Container that exits straight away               | Failed, "The container keeps exiting"          |
+| Wrong container port                             | Never reported as Running                      |
+| Broken update while the old pods are still ready | Failed, not Running                            |
+
 The deployed Nginx application opened successfully through the generated access link and returned `HTTP/1.1 200 OK`. This validates the complete workflow from the frontend dashboard to the running Kubernetes application.
 
 ---
@@ -344,14 +382,18 @@ The current MVP demonstrates:
 - Application access
 - Cloud-native architecture
 - Full-stack integration
+- Custom container images
 
-The current implementation deploys `nginx:latest` as the application image.
+Current limits:
+- One container and one TCP port per application
+- No environment variables or secrets, so images that need them will not start
+- No sign-in. The API can run any image on the cluster, so keep it on your own machine
 
 ---
 
 ## Future Improvements
 
-- Custom container image selection
+- Environment variables and secrets
 - User authentication and authorization
 - Persistent deployment history
 - Deployment rollback

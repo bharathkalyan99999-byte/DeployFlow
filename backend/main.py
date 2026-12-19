@@ -1,9 +1,10 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from kubernetes import client, config
 from kubernetes.client.exceptions import ApiException
 from datetime import datetime
+import json
 import subprocess
 import socket
 
@@ -11,7 +12,7 @@ import socket
 app = FastAPI(
     title="DeployFlow API",
     description="Self-Service Application Deployment Platform",
-    version="0.5.0"
+    version="0.6.0"
 )
 
 
@@ -34,12 +35,100 @@ deployment_history = []
 port_forward_processes = {}
 
 
+# Kubernetes Service names: lowercase letters, numbers and hyphens
+APP_NAME_PATTERN = r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
+
+# [registry[:port]/]repository[:tag][@sha256:digest]
+IMAGE_PATTERN = (
+    r"^([A-Za-z0-9.-]+(:[0-9]+)?/)?"
+    r"[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*"
+    r"(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+    r"(@sha256:[a-f0-9]{64})?$"
+)
+
+# Reasons Kubernetes gives when a container will not start without a change
+FAILURE_REASONS = {
+    "ImagePullBackOff": "Could not pull the image",
+    "InvalidImageName": "The image name is not valid",
+    "CrashLoopBackOff": "The container keeps exiting after it starts",
+    "CreateContainerConfigError": "The container configuration is not valid",
+    "CreateContainerError": "The container could not be created",
+    "RunContainerError": "The container could not be started",
+}
+
+
 class DeploymentRequest(BaseModel):
-    application_name: str
+    application_name: str = Field(pattern=APP_NAME_PATTERN)
     environment: str
+    image: str = Field(
+        default="nginx:latest",
+        max_length=255,
+        pattern=IMAGE_PATTERN
+    )
+    container_port: int = Field(default=80, ge=1, le=65535)
     cpu: str
     memory: str
-    replicas: int
+    replicas: int = Field(ge=1, le=10)
+
+
+def kubernetes_error(e: ApiException) -> HTTPException:
+    """Turn a Kubernetes API error into a message the dashboard can show."""
+
+    try:
+        message = json.loads(e.body)["message"]
+    except (TypeError, ValueError, KeyError):
+        message = "Kubernetes rejected the request"
+
+    rejected = e.status in (400, 403, 422)
+
+    return HTTPException(status_code=400 if rejected else 502, detail=message)
+
+
+def stop_port_forward(application_name: str):
+    existing = port_forward_processes.pop(application_name, None)
+
+    if existing and existing["process"].poll() is None:
+        existing["process"].terminate()
+        existing["process"].wait(timeout=5)
+
+
+def find_failure(deployment):
+    """Explain why the newest version of a deployment is not starting."""
+
+    revision_key = "deployment.kubernetes.io/revision"
+    revision = (deployment.metadata.annotations or {}).get(revision_key)
+    selector = f"app={deployment.metadata.name}"
+
+    replica_sets = client.AppsV1Api().list_namespaced_replica_set(
+        namespace="default",
+        label_selector=selector
+    )
+
+    # Pods left over from the previous version must not affect the result
+    current = {
+        rs.metadata.name
+        for rs in replica_sets.items
+        if (rs.metadata.annotations or {}).get(revision_key) == revision
+    }
+
+    pods = client.CoreV1Api().list_namespaced_pod(
+        namespace="default",
+        label_selector=selector
+    )
+
+    for pod in pods.items:
+        owners = {o.name for o in pod.metadata.owner_references or []}
+
+        if not owners & current:
+            continue
+
+        for container in pod.status.container_statuses or []:
+            waiting = container.state.waiting if container.state else None
+
+            if waiting and waiting.reason in FAILURE_REASONS:
+                return f"{FAILURE_REASONS[waiting.reason]} ({container.image})"
+
+    return None
 
 
 @app.get("/")
@@ -92,7 +181,20 @@ def create_deployment(deployment: DeploymentRequest):
                     containers=[
                         client.V1Container(
                             name=deployment.application_name,
-                            image="nginx:latest",
+                            image=deployment.image,
+                            ports=[
+                                client.V1ContainerPort(
+                                    container_port=deployment.container_port
+                                )
+                            ],
+                            # Ready means the app accepts connections,
+                            # not only that the container has started
+                            readiness_probe=client.V1Probe(
+                                tcp_socket=client.V1TCPSocketAction(
+                                    port=deployment.container_port
+                                ),
+                                period_seconds=2
+                            ),
                             resources=client.V1ResourceRequirements(
                                 requests={
                                     "cpu": deployment.cpu,
@@ -127,7 +229,7 @@ def create_deployment(deployment: DeploymentRequest):
             )
             deployment_action = "updated"
         else:
-            raise
+            raise kubernetes_error(e)
 
     # Kubernetes Service
     service_spec = client.V1Service(
@@ -142,7 +244,7 @@ def create_deployment(deployment: DeploymentRequest):
                 client.V1ServicePort(
                     protocol="TCP",
                     port=80,
-                    target_port=80
+                    target_port=deployment.container_port
                 )
             ],
             type="NodePort"
@@ -166,7 +268,10 @@ def create_deployment(deployment: DeploymentRequest):
             )
             service_action = "updated"
         else:
-            raise
+            raise kubernetes_error(e)
+
+    # An open tunnel would still point at the previous version
+    stop_port_forward(deployment.application_name)
 
     # Record deployment history
     history_entry = {
@@ -177,7 +282,8 @@ def create_deployment(deployment: DeploymentRequest):
         "replicas": deployment.replicas,
         "deployment": deployment_action,
         "service": service_action,
-        "image": "nginx:latest",
+        "image": deployment.image,
+        "container_port": deployment.container_port,
         "timestamp": datetime.utcnow().isoformat() + "Z"
     }
 
@@ -190,7 +296,8 @@ def create_deployment(deployment: DeploymentRequest):
         "deployment": deployment_action,
         "service": service_action,
         "replicas": deployment.replicas,
-        "image": "nginx:latest"
+        "image": deployment.image,
+        "container_port": deployment.container_port
     }
 
 
@@ -221,9 +328,23 @@ def get_deployment_status(application_name: str):
     desired = deployment.spec.replicas or 0
     ready = deployment.status.ready_replicas or 0
     available = deployment.status.available_replicas or 0
+    updated = deployment.status.updated_replicas or 0
+    total = deployment.status.replicas or 0
 
-    if ready == desired and desired > 0:
+    # During an update, pods from the previous version can still be ready.
+    # The rollout is finished only when every pod runs the new version.
+    rolled_out = (
+        (deployment.status.observed_generation or 0)
+        >= deployment.metadata.generation
+        and updated == total == desired
+    )
+
+    message = None
+
+    if rolled_out and ready == desired and desired > 0:
         status = "Running"
+    elif message := find_failure(deployment):
+        status = "Failed"
     elif ready > 0:
         status = "Partially Running"
     else:
@@ -232,6 +353,8 @@ def get_deployment_status(application_name: str):
     return {
         "application_name": application_name,
         "status": status,
+        "message": message,
+        "image": deployment.spec.template.spec.containers[0].image,
         "replicas": desired,
         "ready_replicas": ready,
         "available_replicas": available
